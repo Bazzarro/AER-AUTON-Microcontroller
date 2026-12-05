@@ -29,6 +29,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <sys/times.h>
+#include "stm32l4xx_hal.h"
 
 
 /* Variables */
@@ -143,6 +144,16 @@ int _times(struct tms *buf)
 {
   (void)buf;
   return -1;
+}
+
+int _gettimeofday(struct timeval *tv, void *tzvp)
+{
+  if (tv) {
+    uint32_t ms = HAL_GetTick();
+    tv->tv_sec  = ms / 1000;
+    tv->tv_usec = (ms % 1000) * 1000;
+  }
+  return 0;
 }
 
 int _stat(char *file, struct stat *st)

@@ -23,6 +23,12 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
+#include <rcl/rcl.h>
+#include <rclc/rclc.h>
+#include <rclc/executor.h>
+#include <rmw_microros/rmw_microros.h>
+#include <aer_interfaces/msg/control_cmd.h>
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -32,6 +38,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+#define MAX_SPEED_MPS      5.0f   // Max speed corresponding to 4.5V / 90% throttle
 
 /* USER CODE END PD */
 
@@ -43,10 +51,19 @@
 /* Private variables ---------------------------------------------------------*/
 CAN_HandleTypeDef hcan1;
 
+DAC_HandleTypeDef hdac1;
+
 UART_HandleTypeDef huart2;
 
 osThreadId defaultTaskHandle;
 /* USER CODE BEGIN PV */
+
+rcl_subscription_t subscriber;
+aer_interfaces__msg__ControlCmd msg;
+rclc_executor_t executor;
+rclc_support_t support;
+rcl_allocator_t allocator;
+rcl_node_t node;
 
 /* USER CODE END PV */
 
@@ -55,9 +72,17 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_CAN1_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_DAC1_Init(void);
 void StartDefaultTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
+
+// Declared in it_transport.c (micro_ros_stm32cubemx_utils submodule) — verify these
+// four names match that file exactly before relying on them.
+bool cubemx_transport_open(struct uxrCustomTransport * transport);
+bool cubemx_transport_close(struct uxrCustomTransport * transport);
+size_t cubemx_transport_write(struct uxrCustomTransport * transport, const uint8_t * buf, size_t len, uint8_t * err);
+size_t cubemx_transport_read(struct uxrCustomTransport * transport, uint8_t * buf, size_t len, int timeout, uint8_t * err);
 
 /* USER CODE END PFP */
 
@@ -97,6 +122,7 @@ int main(void)
   MX_GPIO_Init();
   MX_CAN1_Init();
   MX_USART2_UART_Init();
+  MX_DAC1_Init();
   /* USER CODE BEGIN 2 */
 
   /* USER CODE END 2 */
@@ -119,7 +145,7 @@ int main(void)
 
   /* Create the thread(s) */
   /* definition and creation of defaultTask */
-  osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 128);
+  osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 2048);
   defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
@@ -230,6 +256,49 @@ static void MX_CAN1_Init(void)
 }
 
 /**
+  * @brief DAC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_DAC1_Init(void)
+{
+
+  /* USER CODE BEGIN DAC1_Init 0 */
+
+  /* USER CODE END DAC1_Init 0 */
+
+  DAC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN DAC1_Init 1 */
+
+  /* USER CODE END DAC1_Init 1 */
+
+  /** DAC Initialization
+  */
+  hdac1.Instance = DAC1;
+  if (HAL_DAC_Init(&hdac1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** DAC channel OUT1 config
+  */
+  sConfig.DAC_SampleAndHold = DAC_SAMPLEANDHOLD_DISABLE;
+  sConfig.DAC_Trigger = DAC_TRIGGER_NONE;
+  sConfig.DAC_OutputBuffer = DAC_OUTPUTBUFFER_ENABLE;
+  sConfig.DAC_ConnectOnChipPeripheral = DAC_CHIPCONNECT_DISABLE;
+  sConfig.DAC_UserTrimming = DAC_TRIMMING_FACTORY;
+  if (HAL_DAC_ConfigChannel(&hdac1, &sConfig, DAC_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN DAC1_Init 2 */
+
+  /* USER CODE END DAC1_Init 2 */
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -285,6 +354,64 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
+void set_inverter_dac(float velocity_mps) {
+    if (velocity_mps < 0.0f) velocity_mps = 0.0f;
+    if (velocity_mps > MAX_SPEED_MPS) velocity_mps = MAX_SPEED_MPS;
+
+    // Linear mapping: 0.0 m/s -> 0.0V (0 counts), 5.0 m/s -> 4.5V (3686 counts)
+    float throttle_fraction = velocity_mps / MAX_SPEED_MPS;
+    uint32_t dac_value = (uint32_t)(throttle_fraction * 3686.0f);
+
+    HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, dac_value);
+}
+
+void control_callback(const void * msvin) {
+    const aer_interfaces__msg__ControlCmd * cmd = (const aer_interfaces__msg__ControlCmd *)msvin;
+
+    if (cmd->emergency_stop) {
+        set_inverter_dac(0.0f);
+        return;
+    }
+
+    set_inverter_dac(cmd->target_velocity_mps);
+}
+
+void setup_microros(void) {
+    // DAC must be explicitly started before SetValue takes effect — the demo
+    // code never did this, which would have left the output permanently at 0V.
+    HAL_DAC_Start(&hdac1, DAC_CHANNEL_1);
+
+    // Wire micro-ROS to USART2 — without this, there's no transport configured
+    // at all and setup below will silently never connect to the agent.
+    rmw_uros_set_custom_transport(
+        true,
+        (void *) &huart2,
+        cubemx_transport_open,
+        cubemx_transport_close,
+        cubemx_transport_write,
+        cubemx_transport_read
+    );
+
+    allocator = rcl_get_default_allocator();
+    
+    while (rmw_uros_ping_agent(100, 1) != RMW_RET_OK) {
+    osDelay(100);
+}
+
+    rclc_support_init(&support, 0, NULL, &allocator);
+    rclc_node_init_default(&node, "stm32_inverter_bridge", "", &support);
+
+    rclc_subscription_init_default(
+        &subscriber,
+        &node,
+        ROSIDL_GET_MSG_TYPE_SUPPORT(aer_interfaces, msg, ControlCmd),
+        "/control/command"
+    );
+
+    rclc_executor_init(&executor, &support.context, 1, &allocator);
+    rclc_executor_add_subscription(&executor, &subscriber, &msg, &control_callback, ON_NEW_DATA);
+}
+
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
@@ -297,10 +424,12 @@ static void MX_GPIO_Init(void)
 void StartDefaultTask(void const * argument)
 {
   /* USER CODE BEGIN 5 */
+    setup_microros();
+
   /* Infinite loop */
   for(;;)
   {
-    osDelay(1);
+    rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
   }
   /* USER CODE END 5 */
 }
