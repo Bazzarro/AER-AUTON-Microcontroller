@@ -61,6 +61,7 @@ UART_HandleTypeDef huart2;
 osThreadId defaultTaskHandle;
 /* USER CODE BEGIN PV */
 volatile HAL_StatusTypeDef mcp_write_status;
+volatile HAL_StatusTypeDef mcp_ready_status;
 rcl_subscription_t subscriber;
 aer_interfaces__msg__ControlCmd msg;
 rclc_executor_t executor;
@@ -132,8 +133,57 @@ int main(void)
   MX_USART2_UART_Init();
   MX_DAC1_Init();
   MX_I2C1_Init();
+  /* Start the internal DAC so PA4 can show the test result. */
+  /*HAL_DAC_Start(&hdac1, DAC_CHANNEL_1);
+
+  mcp_ready_status = HAL_I2C_IsDeviceReady(
+      &hi2c1,
+      MCP4728_I2C_ADDRESS,
+      3,
+      100
+  );
+
+  if (mcp_ready_status != HAL_OK)
+  {
+      // Approximately 0.4 V = MCP4728 did not acknowledge.
+      HAL_DAC_SetValue(
+          &hdac1,
+          DAC_CHANNEL_1,
+          DAC_ALIGN_12B_R,
+          512
+      );
+  }
+  else
+  {
+      mcp_write_status =
+          MCP4728_SetChannel(0, 2048);
+
+      if (mcp_write_status != HAL_OK)
+      {
+          // Approximately 0.8 V = address worked, but write failed.
+          HAL_DAC_SetValue(
+              &hdac1,
+              DAC_CHANNEL_1,
+              DAC_ALIGN_12B_R,
+              1024
+          );
+      }
+      else
+      {
+          // Approximately 2.0 V = address and write both worked.
+          HAL_DAC_SetValue(
+              &hdac1,
+              DAC_CHANNEL_1,
+              DAC_ALIGN_12B_R,
+              2480
+          );
+      }
+  }
+
+  while (1)
+  {
+  } */
   /* USER CODE BEGIN 2 */
-  #define MCP4728_I2C_ADDRESS (0x60 << 1)
   /* USER CODE END 2 */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -514,12 +564,6 @@ void control_callback(const void * msvin) {
     // Send the value once to MCP4728 VOUTA.
     mcp_write_status =
         MCP4728_SetChannel(0, dac_value);
-
-    if (MCP4728_SetChannel(0, dac_value) != HAL_OK)
-    {
-        // The MCP4728 did not acknowledge the I2C transmission.
-        Error_Handler();
-    }
 }
 
 void setup_microros(void) {
