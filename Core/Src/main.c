@@ -39,6 +39,7 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
+#define MCP4728_I2C_ADDRESS (0x60 << 1)
 #define MAX_SPEED_MPS      5.0f   // Max speed corresponding to 4.5V / 90% throttle
 
 /* USER CODE END PD */
@@ -53,11 +54,13 @@ CAN_HandleTypeDef hcan1;
 
 DAC_HandleTypeDef hdac1;
 
+I2C_HandleTypeDef hi2c1;
+
 UART_HandleTypeDef huart2;
 
 osThreadId defaultTaskHandle;
 /* USER CODE BEGIN PV */
-
+volatile HAL_StatusTypeDef mcp_write_status;
 rcl_subscription_t subscriber;
 aer_interfaces__msg__ControlCmd msg;
 rclc_executor_t executor;
@@ -73,6 +76,7 @@ static void MX_GPIO_Init(void);
 static void MX_CAN1_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_DAC1_Init(void);
+static void MX_I2C1_Init(void);
 void StartDefaultTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
@@ -84,6 +88,10 @@ bool cubemx_transport_close(struct uxrCustomTransport * transport);
 size_t cubemx_transport_write(struct uxrCustomTransport * transport, const uint8_t * buf, size_t len, uint8_t * err);
 size_t cubemx_transport_read(struct uxrCustomTransport * transport, uint8_t * buf, size_t len, int timeout, uint8_t * err);
 
+HAL_StatusTypeDef MCP4728_SetChannel(
+    uint8_t channel,
+    uint16_t value
+);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -123,8 +131,9 @@ int main(void)
   MX_CAN1_Init();
   MX_USART2_UART_Init();
   MX_DAC1_Init();
+  MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
-
+  #define MCP4728_I2C_ADDRESS (0x60 << 1)
   /* USER CODE END 2 */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -299,6 +308,54 @@ static void MX_DAC1_Init(void)
 }
 
 /**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+
+  /* USER CODE BEGIN I2C1_Init 0 */
+
+  /* USER CODE END I2C1_Init 0 */
+
+  /* USER CODE BEGIN I2C1_Init 1 */
+
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.Timing = 0x10D19CE4;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Analogue filter
+  */
+  if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Digital filter
+  */
+  if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C1_Init 2 */
+
+  /* USER CODE END I2C1_Init 2 */
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -346,6 +403,7 @@ static void MX_GPIO_Init(void)
 
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -365,15 +423,103 @@ void set_inverter_dac(float velocity_mps) {
     HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, dac_value);
 }
 
+/**
+ * @brief Write a 12-bit value to one MCP4728 channel.
+ *
+ * @param channel MCP4728 channel:
+ *                0 = VOUTA
+ *                1 = VOUTB
+ *                2 = VOUTC
+ *                3 = VOUTD
+ * @param value   DAC value from 0 to 4095.
+ * @return        HAL status indicating whether the I2C transfer succeeded.
+ */
+HAL_StatusTypeDef MCP4728_SetChannel(uint8_t channel, uint16_t value)
+{
+    uint8_t data[3];
+
+    // Keep the channel within the four-channel range.
+    if (channel > 3)
+    {
+        return HAL_ERROR;
+    }
+
+    // Keep the DAC value within the MCP4728's 12-bit range.
+    if (value > 4095)
+    {
+        value = 4095;
+    }
+
+    /*
+     * MCP4728 multi-write command:
+     * 0x40 selects the DAC input register.
+     * The channel number selects VOUTA, VOUTB, VOUTC, or VOUTD.
+     */
+    data[0] = 0x40 | ((channel & 0x03) << 1);
+
+    // Store the 12-bit DAC value in two bytes.
+    data[1] = (value >> 8) & 0x0F;
+    data[2] = value & 0xFF;
+
+    // Send the command over I2C1.
+    return HAL_I2C_Master_Transmit(
+        &hi2c1,
+        MCP4728_I2C_ADDRESS,
+        data,
+        3,
+        100
+    );
+}
+
+/**
+ * @brief Convert velocity into a 12-bit MCP4728 DAC value.
+ *
+ * 0 m/s = 0
+ * 5 m/s = 4095
+ */
+uint16_t velocity_to_dac(float velocity_mps)
+{
+    if (velocity_mps < 0.0f)
+    {
+        velocity_mps = 0.0f;
+    }
+
+    if (velocity_mps > MAX_SPEED_MPS)
+    {
+        velocity_mps = MAX_SPEED_MPS;
+    }
+
+    return (uint16_t)((velocity_mps / MAX_SPEED_MPS) * 4095.0f);
+}
+
 void control_callback(const void * msvin) {
     const aer_interfaces__msg__ControlCmd * cmd = (const aer_interfaces__msg__ControlCmd *)msvin;
 
-    if (cmd->emergency_stop) {
+    if (cmd->emergency_stop)
+    {
         set_inverter_dac(0.0f);
+
+        // Also set MCP4728 VOUTA to zero.
+        mcp_write_status =
+            MCP4728_SetChannel(0, 0);
+
         return;
     }
 
     set_inverter_dac(cmd->target_velocity_mps);
+
+    uint16_t dac_value =
+        velocity_to_dac(cmd->target_velocity_mps);
+
+    // Send the value once to MCP4728 VOUTA.
+    mcp_write_status =
+        MCP4728_SetChannel(0, dac_value);
+
+    if (MCP4728_SetChannel(0, dac_value) != HAL_OK)
+    {
+        // The MCP4728 did not acknowledge the I2C transmission.
+        Error_Handler();
+    }
 }
 
 void setup_microros(void) {
